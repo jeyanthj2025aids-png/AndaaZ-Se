@@ -1,0 +1,261 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    background-color: #f7f3ea;
+    color: #202722;
+  }
+
+  body {
+    background-color: #f7f3ea;
+    color: #202722;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      animation-delay: 0ms !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
+
+.atelier-canvas {
+  position: relative;
+  background-color: #f7f3ea;
+  color: #202722;
+}
+
+.atelier-canvas::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+  opacity: 0.02;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160' viewBox='0 0 160 160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)' opacity='1'/%3E%3C/svg%3E");
+}
+
+/* Deep Forest panel & hero scrims (matches Screenshot 1 Hero & Screenshot 2 Studio Banner) */
+.dark-scrim-hero {
+  background:
+    radial-gradient(
+      circle at 84% 18%,
+      rgba(196, 119, 69, 0.16),
+      transparent 52%
+    ),
+    radial-gradient(
+      circle at 12% 88%,
+      rgba(200, 164, 107, 0.12),
+      transparent 50%
+    ),
+    linear-gradient(
+      118deg,
+      rgba(23, 43, 37, 0.94) 0%,
+      rgba(23, 43, 37, 0.88) 54%,
+      rgba(41, 35, 31, 0.86) 100%
+    );
+}
+
+/* Warm Ivory culinary photography scrims (matches Screenshot 1 lower sections & Screenshot 2 Studio backdrop) */
+.ivory-scrim-studio {
+  background:
+    radial-gradient(
+      900px 500px at 86% 12%,
+      rgba(196, 119, 69, 0.08),
+      transparent 60%
+    ),
+    radial-gradient(
+      880px 520px at 14% 84%,
+      rgba(231, 217, 195, 0.55),
+      transparent 68%
+    ),
+    linear-gradient(
+      180deg,
+      rgba(247, 243, 234, 0.84) 0%,
+      rgba(247, 243, 234, 0.78) 50%,
+      rgba(231, 217, 195, 0.86) 100%
+    );
+}
+
+.ivory-scrim-section {
+  background: linear-gradient(
+    180deg,
+    rgba(247, 243, 234, 0.86) 0%,
+    rgba(252, 249, 242, 0.82) 52%,
+    rgba(231, 217, 195, 0.86) 100%
+  );
+}
+
+/* Subtle 200-300ms editorial hover interactions */
+.atelier-logo {
+  transition:
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 240ms ease;
+}
+
+.atelier-logo:hover,
+.atelier-logo:focus-visible {
+  transform: translateY(-1px);
+  filter: drop-shadow(0 6px 14px rgba(196, 119, 69, 0.25));
+}
+
+.atelier-icon {
+  transition:
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 220ms ease,
+    filter 220ms ease;
+}
+
+.group:hover .atelier-icon,
+.group:focus-visible .atelier-icon,
+.atelier-icon:hover {
+  transform: translateY(-1.5px);
+}
+
+.atelier-card-hover {
+  transition:
+    transform 250ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 250ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 220ms ease;
+}
+
+.atelier-card-hover:hover,
+.atelier-card-hover:focus-within {
+  transform: translateY(-2px);
+  border-color: rgba(196, 119, 69, 0.65);
+  box-shadow:
+    0 6px 18px rgba(23, 43, 37, 0.08),
+    0 22px 42px -16px rgba(23, 43, 37, 0.2);
+}
+
+.atelier-btn-primary {
+  transition:
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 220ms ease,
+    box-shadow 220ms ease;
+}
+
+.atelier-btn-primary:hover:not(:disabled),
+.atelier-btn-primary:focus-visible:not(:disabled) {
+  transform: translateY(-1.5px);
+  box-shadow: 0 10px 24px -8px rgba(196, 119, 69, 0.45);
+}
+
+.atelier-btn-primary:active:not(:disabled) {
+  transform: translateY(0) scale(0.985);
+}
+
+.atelier-btn-secondary {
+  transition:
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 220ms ease,
+    border-color 220ms ease,
+    color 220ms ease;
+}
+
+.atelier-btn-secondary:hover:not(:disabled),
+.atelier-btn-secondary:focus-visible:not(:disabled) {
+  transform: translateY(-1px);
+  border-color: #c47745;
+}
+
+.atelier-btn-secondary:active:not(:disabled) {
+  transform: translateY(0) scale(0.985);
+}
+
+.atelier-nav-link {
+  position: relative;
+  transition: color 220ms ease;
+}
+
+.atelier-nav-link::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: -4px;
+  width: 0;
+  height: 2px;
+  background-color: #c47745;
+  transition: width 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.atelier-nav-link:hover::after,
+.atelier-nav-link:focus-visible::after {
+  width: 100%;
+}
+
+.atelier-img-zoom {
+  transition: transform 480ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.group:hover .atelier-img-zoom,
+.atelier-img-zoom:hover {
+  transform: scale(1.03);
+}
+
+.stagger-1 {
+  animation-delay: 50ms;
+}
+.stagger-2 {
+  animation-delay: 110ms;
+}
+.stagger-3 {
+  animation-delay: 170ms;
+}
+.stagger-4 {
+  animation-delay: 230ms;
+}
+.stagger-5 {
+  animation-delay: 290ms;
+}
+.stagger-6 {
+  animation-delay: 350ms;
+}
+
+@keyframes tick-stroke-draw {
+  0% {
+    stroke-dashoffset: 24;
+    transform: scale(0.8);
+  }
+  70% {
+    stroke-dashoffset: 0;
+    transform: scale(1.08);
+  }
+  100% {
+    stroke-dashoffset: 0;
+    transform: scale(1);
+  }
+}
+
+.atelier-tick-draw path,
+.atelier-tick-draw polyline {
+  stroke-dasharray: 24;
+  stroke-dashoffset: 0;
+  animation: tick-stroke-draw 0.45s cubic-bezier(0.34, 1.56, 0.64, 1) both;
+}
+
+@keyframes emerald-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.28);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(16, 185, 129, 0);
+  }
+}
+
+.atelier-emerald-ring {
+  animation: emerald-pulse 2.4s ease-in-out infinite;
+}

@@ -1,0 +1,10 @@
+[project]
+name = "andaaz-se-backend"
+version = "0.1.0"
+description = "Andaaz Se backend API for transforming cooking videos into structured recipes."
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-v"
