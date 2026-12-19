@@ -2,7 +2,11 @@
 
 from fastapi import APIRouter, BackgroundTasks, Depends, status
 
-from app.api.dependencies import get_current_verified_user, get_media_processing_service
+from app.api.dependencies import (
+    get_current_verified_user,
+    get_media_processing_service,
+    verify_csrf_for_cookie_request,
+)
 from app.schemas.auth import AuthenticatedUser
 from app.schemas.media import MediaProcessingResponse
 from app.services.processing_service import MediaProcessingService
@@ -14,6 +18,7 @@ router = APIRouter(prefix="/videos", tags=["processing"])
     "/{video_id}/process",
     response_model=MediaProcessingResponse,
     status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(verify_csrf_for_cookie_request)],
     summary="Start media metadata, audio extraction, and frame sampling",
 )
 def start_video_processing(

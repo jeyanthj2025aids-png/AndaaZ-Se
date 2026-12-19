@@ -6,11 +6,12 @@ from datetime import datetime, timezone
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.adapters.repository import SQLiteVideoRepository
+from app.adapters.repository import PostgresVideoRepository, SQLiteVideoRepository
 from app.api.router import api_router
 from app.core.config import RepositoryBackend, Settings, StorageBackend, get_settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging, get_logger
+from app.services.reliability import recover_startup_jobs
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -22,19 +23,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         application.state.started_at = datetime.now(timezone.utc)
+        postgres_repo: PostgresVideoRepository | None = None
+        active_repo = None
         if resolved_settings.storage_backend == StorageBackend.LOCAL:
             resolved_settings.local_storage_dir.mkdir(parents=True, exist_ok=True)
             resolved_settings.processing_storage_dir.mkdir(parents=True, exist_ok=True)
         if resolved_settings.repository_backend == RepositoryBackend.SQLITE:
-            SQLiteVideoRepository(db_path=resolved_settings.sqlite_db_path).initialize()
+            sqlite_repo = SQLiteVideoRepository(db_path=resolved_settings.sqlite_db_path)
+            sqlite_repo.initialize()
+            active_repo = sqlite_repo
+        elif resolved_settings.repository_backend == RepositoryBackend.POSTGRESQL:
+            postgres_repo = PostgresVideoRepository(
+                dsn=resolved_settings.effective_database_url
+            )
+            postgres_repo.initialize()
+            application.state.postgres_repository = postgres_repo
+            active_repo = postgres_repo
+        if active_repo is not None:
+            recover_startup_jobs(active_repo, resolved_settings)
         logger.info(
             "Starting %s v%s in %s mode",
             resolved_settings.app_name,
             resolved_settings.app_version,
             resolved_settings.app_env.value,
         )
-        yield
-        logger.info("Shutting down %s", resolved_settings.app_name)
+        try:
+            yield
+        finally:
+            if postgres_repo is not None:
+                postgres_repo.close()
+                application.state.postgres_repository = None
+            logger.info("Shutting down %s", resolved_settings.app_name)
 
     application = FastAPI(
         title=resolved_settings.app_name,
@@ -50,6 +69,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["*"],
+        expose_headers=["Retry-After", "X-CSRF-Token"],
     )
 
     application.dependency_overrides[get_settings] = lambda: resolved_settings

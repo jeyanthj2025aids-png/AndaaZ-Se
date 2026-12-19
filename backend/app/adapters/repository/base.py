@@ -279,3 +279,42 @@ class VideoRepository(Protocol):
     def revoke_all_user_sessions(self, user_id: str, *, revoked_at: datetime) -> None:
         """Revoke every active auth session belonging to a user."""
         ...
+
+    def check_rate_limit(
+        self,
+        rate_key: str,
+        *,
+        max_attempts: int,
+        window_seconds: int,
+        now: datetime,
+    ) -> tuple[bool, int]:
+        """Return (is_limited, retry_after_seconds) without incrementing attempts."""
+        ...
+
+    def consume_rate_limit(
+        self,
+        rate_key: str,
+        *,
+        max_attempts: int,
+        window_seconds: int,
+        now: datetime,
+    ) -> tuple[bool, int]:
+        """Atomically record a request/attempt and return (allowed, retry_after_seconds)."""
+        ...
+
+    def reset_rate_limit(self, rate_key: str) -> None:
+        """Clear rate-limit state for rate_key."""
+        ...
+
+    def ping(self) -> None:
+        """Execute a lightweight connectivity probe against the repository."""
+        ...
+
+    def recover_stale_jobs(
+        self,
+        *,
+        stale_before: datetime,
+        recovered_at: datetime,
+    ) -> dict[str, int]:
+        """Mark interrupted active jobs older than stale_before as failed cleanly."""
+        ...

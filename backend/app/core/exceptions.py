@@ -20,12 +20,30 @@ class AppError(Exception):
         code: str = "application_error",
         status_code: int = status.HTTP_400_BAD_REQUEST,
         details: dict | list | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
         self.code = code
         self.status_code = status_code
         self.details = details
+        self.headers = headers
+
+
+class DuplicateRecordError(AppError):
+    """Database-independent domain error raised on unique constraint violations."""
+
+    def __init__(
+        self,
+        message: str = "A record with this identifier already exists.",
+        *,
+        code: str = "duplicate_record",
+    ) -> None:
+        super().__init__(
+            message,
+            code=code,
+            status_code=status.HTTP_409_CONFLICT,
+        )
 
 
 def register_exception_handlers(app: FastAPI) -> None:
@@ -41,7 +59,11 @@ def register_exception_handlers(app: FastAPI) -> None:
                 details=exc.details,
             )
         )
-        return JSONResponse(status_code=exc.status_code, content=payload.model_dump())
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=payload.model_dump(),
+            headers=exc.headers,
+        )
 
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(

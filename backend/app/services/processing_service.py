@@ -1,13 +1,15 @@
 """Orchestrates media metadata extraction, audio extraction, and frame sampling."""
 
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
+import tempfile
 
 from fastapi import BackgroundTasks, status
 
 from app.adapters.repository.base import VideoRepository
 from app.adapters.storage.base import StorageAdapter
-from app.core.config import Settings
+from app.core.config import Settings, StorageBackend
 from app.core.exceptions import AppError
 from app.core.logging import get_logger
 from app.schemas.media import (
@@ -23,6 +25,7 @@ from app.services.media import (
     resolve_media_tools,
     sample_frames,
 )
+from app.services.reliability import acquire_job_lock
 
 logger = get_logger(__name__)
 
@@ -70,34 +73,35 @@ class MediaProcessingService:
                 status_code=status.HTTP_404_NOT_FOUND,
             )
 
-        existing = self.repository.get_processing(video_id)
-        if existing and existing.status in ACTIVE_PROCESSING_STATUSES:
-            raise AppError(
-                f"Media processing is already in progress for video '{video_id}'.",
-                code="processing_in_progress",
-                status_code=status.HTTP_409_CONFLICT,
+        with acquire_job_lock("processing", video_id):
+            existing = self.repository.get_processing(video_id)
+            if existing and existing.status in ACTIVE_PROCESSING_STATUSES:
+                raise AppError(
+                    f"Media processing is already in progress for video '{video_id}'.",
+                    code="processing_in_progress",
+                    status_code=status.HTTP_409_CONFLICT,
+                )
+
+            # Do not silently skip or queue if FFmpeg/FFprobe are unavailable.
+            resolve_media_tools(self.settings)
+
+            now = datetime.now(timezone.utc)
+            initial_record = MediaProcessingRecord(
+                video_id=video_id,
+                status=MediaProcessingStatus.QUEUED,
+                started_at=now,
+                completed_at=None,
+                error_code=None,
+                error_message=None,
+                metadata=None,
+                audio=None,
+                frames=[],
             )
+            self.repository.upsert_processing(initial_record)
+            self.repository.update_video_status(video_id, VideoUploadStatus.PROCESSING)
 
-        # Do not silently skip or queue if FFmpeg/FFprobe are unavailable.
-        resolve_media_tools(self.settings)
-
-        now = datetime.now(timezone.utc)
-        initial_record = MediaProcessingRecord(
-            video_id=video_id,
-            status=MediaProcessingStatus.QUEUED,
-            started_at=now,
-            completed_at=None,
-            error_code=None,
-            error_message=None,
-            metadata=None,
-            audio=None,
-            frames=[],
-        )
-        self.repository.upsert_processing(initial_record)
-        self.repository.update_video_status(video_id, VideoUploadStatus.PROCESSING)
-
-        background_tasks.add_task(self.run_processing, video_id)
-        return MediaProcessingResponse.from_record(initial_record)
+            background_tasks.add_task(self.run_processing, video_id)
+            return MediaProcessingResponse.from_record(initial_record)
 
     def run_processing(self, video_id: str) -> MediaProcessingResponse:
         """Execute FFprobe, WAV extraction, and frame sampling stage by stage."""
@@ -118,10 +122,22 @@ class MediaProcessingService:
 
         try:
             tools = resolve_media_tools(self.settings)
-            output_dir = self._video_output_dir(video_id)
-            frames_dir = output_dir / "frames"
+            use_persistent_local_dir = (
+                self.settings.storage_backend == StorageBackend.LOCAL
+            )
+            work_ctx = (
+                nullcontext(str(self._video_output_dir(video_id)))
+                if use_persistent_local_dir
+                else tempfile.TemporaryDirectory(prefix=f"andaaz_proc_{video_id}_")
+            )
 
-            with self.storage.open_local_file(video.storage_key) as input_path:
+            with (
+                work_ctx as work_dir_str,
+                self.storage.open_local_file(video.storage_key) as input_path,
+            ):
+                output_dir = Path(work_dir_str)
+                frames_dir = output_dir / "frames"
+
                 record.status = MediaProcessingStatus.PROBING
                 record.error_code = None
                 record.error_message = None
@@ -145,6 +161,12 @@ class MediaProcessingService:
                     tools=tools,
                     timeout_seconds=self.settings.media_process_timeout_seconds,
                 )
+                if audio_result.extracted and audio_result.storage_key:
+                    self.storage.put_file(
+                        audio_result.storage_key,
+                        output_dir / "audio.wav",
+                        "audio/wav",
+                    )
                 record.audio = audio_result
 
                 record.status = MediaProcessingStatus.SAMPLING_FRAMES
@@ -158,6 +180,12 @@ class MediaProcessingService:
                     settings=self.settings,
                     tools=tools,
                 )
+                for frame in frames:
+                    self.storage.put_file(
+                        frame.storage_key,
+                        frames_dir / Path(frame.storage_key).name,
+                        "image/jpeg",
+                    )
                 record.frames = frames
                 record.status = MediaProcessingStatus.COMPLETED
                 record.completed_at = datetime.now(timezone.utc)

@@ -2,7 +2,12 @@
 
 from fastapi import APIRouter, BackgroundTasks, Depends, status
 
-from app.api.dependencies import get_current_verified_user, get_visual_analysis_service
+from app.api.dependencies import (
+    enforce_ai_rate_limit,
+    get_current_verified_user,
+    get_visual_analysis_service,
+    verify_csrf_for_cookie_request,
+)
 from app.schemas.auth import AuthenticatedUser
 from app.schemas.vision import VisualAnalysisResponse
 from app.services.vision_service import VisualAnalysisService
@@ -14,6 +19,10 @@ router = APIRouter(prefix="/videos", tags=["visual-analysis"])
     "/{video_id}/analyze-visuals",
     response_model=VisualAnalysisResponse,
     status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[
+        Depends(verify_csrf_for_cookie_request),
+        Depends(enforce_ai_rate_limit),
+    ],
     summary="Start Gemini visual analysis on extracted video frames",
 )
 def start_visual_analysis(

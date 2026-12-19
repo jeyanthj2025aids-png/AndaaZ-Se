@@ -32,7 +32,9 @@ router = APIRouter(prefix="/auth", tags=["authentication"])
 def _client_ip(request: Request) -> str | None:
     forwarded = request.headers.get("X-Forwarded-For")
     if forwarded:
-        return forwarded.split(",")[0].strip()
+        parts = [p.strip() for p in forwarded.split(",") if p.strip()]
+        if parts:
+            return parts[-1]
     return request.client.host if request.client else None
 
 
@@ -47,6 +49,7 @@ def _set_auth_cookies(
 ) -> None:
     secure = settings.effective_auth_cookie_secure
     samesite = settings.auth_cookie_samesite.lower()
+    domain = settings.auth_cookie_domain
 
     response.set_cookie(
         key=ACCESS_COOKIE_NAME,
@@ -55,6 +58,7 @@ def _set_auth_cookies(
         httponly=True,
         secure=secure,
         samesite=samesite,
+        domain=domain,
         path="/api",
     )
     response.set_cookie(
@@ -64,6 +68,7 @@ def _set_auth_cookies(
         httponly=True,
         secure=secure,
         samesite=samesite,
+        domain=domain,
         path="/api/auth",
     )
     response.set_cookie(
@@ -73,6 +78,7 @@ def _set_auth_cookies(
         httponly=False,
         secure=secure,
         samesite=samesite,
+        domain=domain,
         path="/",
     )
 
@@ -80,9 +86,11 @@ def _set_auth_cookies(
 def _clear_auth_cookies(response: Response, *, settings: Settings) -> None:
     secure = settings.effective_auth_cookie_secure
     samesite = settings.auth_cookie_samesite.lower()
+    domain = settings.auth_cookie_domain
     response.delete_cookie(
         key=ACCESS_COOKIE_NAME,
         path="/api",
+        domain=domain,
         secure=secure,
         samesite=samesite,
         httponly=True,
@@ -90,6 +98,7 @@ def _clear_auth_cookies(response: Response, *, settings: Settings) -> None:
     response.delete_cookie(
         key=REFRESH_COOKIE_NAME,
         path="/api/auth",
+        domain=domain,
         secure=secure,
         samesite=samesite,
         httponly=True,
@@ -97,6 +106,7 @@ def _clear_auth_cookies(response: Response, *, settings: Settings) -> None:
     response.delete_cookie(
         key=CSRF_COOKIE_NAME,
         path="/",
+        domain=domain,
         secure=secure,
         samesite=samesite,
         httponly=False,
@@ -111,10 +121,11 @@ def _clear_auth_cookies(response: Response, *, settings: Settings) -> None:
 )
 def register(
     payload: RegisterRequest,
+    request: Request,
     auth_service: AuthService = Depends(get_auth_service),
 ) -> RegisterResponse:
     """Create a user account, verify duplicate prevention, and send verification if configured."""
-    return auth_service.register(payload)
+    return auth_service.register(payload, client_ip=_client_ip(request))
 
 
 @router.post(
@@ -202,9 +213,14 @@ def logout(
     summary="Return the currently authenticated, email-verified user profile",
 )
 def get_me(
+    request: Request,
+    response: Response,
     current_user: AuthenticatedUser = Depends(get_current_verified_user),
 ) -> UserPublic:
     """Require an active, verified session and return safe user profile fields."""
+    csrf_cookie = request.cookies.get(CSRF_COOKIE_NAME)
+    if csrf_cookie:
+        response.headers["X-CSRF-Token"] = csrf_cookie
     return UserPublic(
         user_id=current_user.user_id,
         full_name=current_user.full_name,

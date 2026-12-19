@@ -2,17 +2,25 @@
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, status
+from fastapi.responses import JSONResponse
 
+from app.adapters.repository.base import VideoRepository
+from app.adapters.storage.base import StorageAdapter
+from app.api.dependencies import get_storage_adapter, get_video_repository
 from app.core.config import AIProvider, STTProvider, Settings, VisionProvider, get_settings
+from app.core.logging import get_logger
 from app.schemas.common import (
     CapabilityStatus,
     ConfiguredModules,
     HealthResponse,
+    LivenessResponse,
+    ReadinessResponse,
     ServiceCapabilities,
 )
 
 router = APIRouter(tags=["health"])
+logger = get_logger(__name__)
 
 
 @router.get(
@@ -94,4 +102,74 @@ async def get_health(
             audio=CapabilityStatus(available=audio_available, reason=audio_reason),
             visual=CapabilityStatus(available=visual_available, reason=visual_reason),
         ),
+    )
+
+
+@router.get(
+    "/health/live",
+    response_model=LivenessResponse,
+    summary="Liveness probe confirming process is running",
+)
+async def get_liveness(
+    settings: Settings = Depends(get_settings),
+) -> LivenessResponse:
+    """Confirm the API process is alive without probing external dependencies."""
+    return LivenessResponse(
+        status="alive",
+        service=settings.app_name,
+        version=settings.app_version,
+        timestamp=datetime.now(timezone.utc),
+    )
+
+
+@router.get(
+    "/health/ready",
+    response_model=ReadinessResponse,
+    summary="Readiness probe verifying database and storage dependencies",
+)
+def get_readiness(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> JSONResponse:
+    """Verify configured database and storage dependencies without exposing secrets."""
+    checks: dict[str, str] = {"database": "unavailable", "storage": "unavailable"}
+
+    try:
+        repo_override = request.app.dependency_overrides.get(get_video_repository)
+        repository: VideoRepository = (
+            repo_override()
+            if repo_override is not None
+            else get_video_repository(request=request, settings=settings)
+        )
+        repository.ping()
+        checks["database"] = "ok"
+    except Exception as exc:
+        logger.warning("Readiness database check failed: %s", exc.__class__.__name__)
+        checks["database"] = "unavailable"
+
+    try:
+        storage_override = request.app.dependency_overrides.get(get_storage_adapter)
+        storage: StorageAdapter = (
+            storage_override()
+            if storage_override is not None
+            else get_storage_adapter(settings=settings)
+        )
+        storage.check_readiness()
+        checks["storage"] = "ok"
+    except Exception as exc:
+        logger.warning("Readiness storage check failed: %s", exc.__class__.__name__)
+        checks["storage"] = "unavailable"
+
+    all_ready = all(val == "ok" for val in checks.values())
+    payload = ReadinessResponse(
+        status="ready" if all_ready else "not_ready",
+        service=settings.app_name,
+        version=settings.app_version,
+        environment=settings.app_env.value,
+        timestamp=datetime.now(timezone.utc),
+        checks=checks,
+    )
+    return JSONResponse(
+        status_code=status.HTTP_200_OK if all_ready else status.HTTP_503_SERVICE_UNAVAILABLE,
+        content=payload.model_dump(mode="json"),
     )

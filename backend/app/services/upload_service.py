@@ -167,15 +167,18 @@ class VideoUploadService:
         return VideoUploadResponse.model_validate(record.model_dump())
 
     def delete_video(self, video_id: str, *, user_id: str) -> dict[str, str]:
-        """Delete user-owned video metadata, raw upload object, and processed artifacts."""
-        deleted = self.repository.delete_video(video_id, user_id=user_id)
-        if deleted is None:
+        """Delete user-owned video raw object, processed artifacts, and metadata safely."""
+        existing = self.repository.get_video(video_id, user_id=user_id)
+        if existing is None:
             raise AppError(
                 f"Video '{video_id}' was not found.",
                 code="video_not_found",
                 status_code=status.HTTP_404_NOT_FOUND,
             )
-        self.storage.delete(deleted.storage_key)
+
+        # Delete remote/local media artifacts before removing DB metadata so failures can be retried cleanly.
+        self.storage.delete_prefix(f"processed/{video_id}/")
+        self.storage.delete(existing.storage_key)
 
         base_dir = self.settings.processing_storage_dir.resolve()
         proc_dir = (base_dir / video_id).resolve()
@@ -185,5 +188,13 @@ class VideoUploadService:
                 shutil.rmtree(proc_dir, ignore_errors=True)
         except ValueError:
             pass
+
+        deleted = self.repository.delete_video(video_id, user_id=user_id)
+        if deleted is None:
+            raise AppError(
+                f"Video '{video_id}' was not found.",
+                code="video_not_found",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
         logger.info("Deleted video_id=%s for user_id=%s", video_id, user_id)
         return {"status": "deleted", "video_id": video_id}

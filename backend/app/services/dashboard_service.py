@@ -7,7 +7,9 @@ from pathlib import Path
 from fastapi import status
 
 from app.adapters.repository.base import VideoRepository
-from app.core.config import Settings
+from app.adapters.storage.base import StorageAdapter
+from app.adapters.storage.local import LocalStorageAdapter
+from app.core.config import Settings, StorageBackend
 from app.core.exceptions import AppError
 from app.schemas.dashboard import (
     DashboardActivityItem,
@@ -80,14 +82,23 @@ def _derive_activity_status(
 class DashboardService:
     """Reads real video, processing, visual, recipe, and translation records for Dashboard."""
 
-    def __init__(self, *, repository: VideoRepository, settings: Settings) -> None:
+    def __init__(
+        self,
+        *,
+        repository: VideoRepository,
+        settings: Settings,
+        storage: StorageAdapter | None = None,
+    ) -> None:
         self.repository = repository
         self.settings = settings
+        self.storage = storage or LocalStorageAdapter(
+            base_dir=settings.local_storage_dir,
+            processing_dir=settings.processing_storage_dir,
+        )
 
-    def _find_first_existing_thumbnail(
-        self, video_id: str, frames_json: str | None
-    ) -> Path | None:
-        """Locate the first extracted JPEG frame safely inside processing_storage_dir."""
+    @staticmethod
+    def _first_frame_storage_key(video_id: str, frames_json: str | None) -> str | None:
+        """Normalize the first frame storage key safely for local or R2/S3 lookup."""
         if not frames_json:
             return None
         try:
@@ -97,28 +108,18 @@ class DashboardService:
         if not isinstance(frames, list) or not frames:
             return None
 
-        base_frames_dir = (
-            self.settings.processing_storage_dir.resolve() / video_id / "frames"
-        ).resolve()
-
         for item in frames:
             storage_key = item.get("storage_key") if isinstance(item, dict) else None
             if not storage_key or not isinstance(storage_key, str):
                 continue
             frame_name = Path(storage_key).name
-            if not frame_name:
+            if not frame_name or frame_name in {".", ".."}:
                 continue
-            candidate = (base_frames_dir / frame_name).resolve()
-            try:
-                candidate.relative_to(base_frames_dir)
-            except ValueError:
-                continue
-            if candidate.is_file():
-                return candidate
+            return f"processed/{video_id}/frames/{frame_name}"
         return None
 
-    def resolve_thumbnail_path(self, video_id: str, *, user_id: str) -> Path:
-        """Return safe local path to a user-owned video's first thumbnail frame or raise 404."""
+    def get_thumbnail_bytes(self, video_id: str, *, user_id: str) -> bytes:
+        """Load first extracted JPEG frame bytes for a user-owned video or raise 404."""
         video = self.repository.get_video(video_id, user_id=user_id)
         if video is None:
             raise AppError(
@@ -136,14 +137,25 @@ class DashboardService:
             )
 
         frames_json = json.dumps([frame.model_dump() for frame in processing.frames])
-        thumb_path = self._find_first_existing_thumbnail(video_id, frames_json)
-        if thumb_path is None:
+        thumb_key = self._first_frame_storage_key(video_id, frames_json)
+        if thumb_key is None:
             raise AppError(
                 f"Thumbnail file is unavailable for video '{video_id}'.",
                 code="thumbnail_not_found",
                 status_code=status.HTTP_404_NOT_FOUND,
             )
-        return thumb_path
+
+        try:
+            with self.storage.open_local_file(thumb_key) as thumb_path:
+                return thumb_path.read_bytes()
+        except AppError as exc:
+            if exc.code == "stored_video_not_found":
+                raise AppError(
+                    f"Thumbnail file is unavailable for video '{video_id}'.",
+                    code="thumbnail_not_found",
+                    status_code=status.HTTP_404_NOT_FOUND,
+                ) from exc
+            raise
 
     def get_dashboard(
         self,
@@ -205,14 +217,23 @@ class DashboardService:
                 available_languages = []
                 active_language = None
 
-            thumb_path = self._find_first_existing_thumbnail(
+            thumb_key = self._first_frame_storage_key(
                 row["video_id"], row.get("frames_json")
             )
-            thumbnail_url = (
-                f"/api/videos/{row['video_id']}/thumbnail"
-                if thumb_path is not None
-                else None
-            )
+            if thumb_key is None:
+                thumbnail_url = None
+            elif self.settings.storage_backend == StorageBackend.LOCAL:
+                thumbnail_url = (
+                    f"/api/videos/{row['video_id']}/thumbnail"
+                    if self.storage.exists(thumb_key)
+                    else None
+                )
+            else:
+                thumbnail_url = (
+                    f"/api/videos/{row['video_id']}/thumbnail"
+                    if processing_status == MediaProcessingStatus.COMPLETED.value
+                    else None
+                )
 
             items.append(
                 DashboardActivityItem(

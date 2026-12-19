@@ -27,12 +27,14 @@ class StorageBackend(str, Enum):
 
     LOCAL = "local"
     S3 = "s3"
+    R2 = "r2"
 
 
 class RepositoryBackend(str, Enum):
     """Supported recipe/job persistence backends."""
 
     SQLITE = "sqlite"
+    POSTGRESQL = "postgresql"
     DYNAMODB = "dynamodb"
 
 
@@ -112,6 +114,7 @@ class Settings(BaseSettings):
     local_storage_dir: Path = Field(default=BACKEND_DIR / "data" / "uploads")
     processing_storage_dir: Path = Field(default=BACKEND_DIR / "data" / "processed")
     sqlite_db_path: Path = Field(default=BACKEND_DIR / "data" / "andaaz_se.db")
+    database_url: SecretStr | None = Field(default=None)
 
     ffmpeg_path: str = Field(default="ffmpeg", min_length=1)
     ffprobe_path: str = Field(default="ffprobe", min_length=1)
@@ -123,6 +126,9 @@ class Settings(BaseSettings):
 
     aws_region: str | None = Field(default=None)
     s3_bucket_name: str | None = Field(default=None)
+    s3_endpoint_url: str | None = Field(default=None)
+    s3_access_key_id: SecretStr | None = Field(default=None)
+    s3_secret_access_key: SecretStr | None = Field(default=None)
     aws_transcribe_s3_bucket: str | None = Field(default=None)
     aws_transcribe_s3_prefix: str = Field(default="transcribe-staging")
     aws_transcribe_cleanup_staging: bool = Field(default=True)
@@ -165,8 +171,16 @@ class Settings(BaseSettings):
     auth_login_max_attempts: int = Field(default=5, ge=2, le=25)
     auth_login_window_seconds: int = Field(default=300, ge=30, le=3600)
     auth_login_lockout_seconds: int = Field(default=300, ge=30, le=3600)
+    auth_register_max_attempts: int = Field(default=10, ge=2, le=100)
+    auth_register_window_seconds: int = Field(default=300, ge=30, le=3600)
+    upload_rate_limit_max_requests: int = Field(default=20, ge=2, le=500)
+    upload_rate_limit_window_seconds: int = Field(default=300, ge=30, le=3600)
+    ai_rate_limit_max_requests: int = Field(default=30, ge=2, le=500)
+    ai_rate_limit_window_seconds: int = Field(default=300, ge=30, le=3600)
+    stale_job_timeout_seconds: int = Field(default=900, ge=0, le=86400)
     auth_cookie_secure: bool | None = Field(default=None)
     auth_cookie_samesite: str = Field(default="lax")
+    auth_cookie_domain: str | None = Field(default=None)
     auth_require_email_verification: bool | None = Field(default=None)
     frontend_base_url: str = Field(default="http://localhost:5173")
 
@@ -180,6 +194,9 @@ class Settings(BaseSettings):
     _ephemeral_dev_auth_secret: str | None = PrivateAttr(default=None)
 
     @field_validator(
+        "database_url",
+        "s3_access_key_id",
+        "s3_secret_access_key",
         "gemini_api_key",
         "groq_api_key",
         "cloudflare_api_token",
@@ -190,6 +207,15 @@ class Settings(BaseSettings):
     @classmethod
     def normalize_blank_api_key(cls, value: object) -> object:
         """Treat blank API key values as unset."""
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+    @field_validator("s3_endpoint_url", "s3_bucket_name", "auth_cookie_domain", mode="before")
+    @classmethod
+    def normalize_blank_optional_str(cls, value: object) -> object:
+        """Treat blank optional configuration strings as unset."""
         if isinstance(value, str):
             stripped = value.strip()
             return stripped or None
@@ -234,6 +260,21 @@ class Settings(BaseSettings):
             return None
         val = secret.get_secret_value().strip()
         return val or None
+
+    @property
+    def effective_database_url(self) -> str | None:
+        """Return configured SQL/PostgreSQL connection string when set, else None."""
+        return self._extract_secret(self.database_url)
+
+    @property
+    def effective_s3_access_key_id(self) -> str | None:
+        """Return configured R2/S3 access key ID when set, else None."""
+        return self._extract_secret(self.s3_access_key_id)
+
+    @property
+    def effective_s3_secret_access_key(self) -> str | None:
+        """Return configured R2/S3 secret access key when set, else None."""
+        return self._extract_secret(self.s3_secret_access_key)
 
     @property
     def effective_gemini_api_key(self) -> str | None:
@@ -383,9 +424,22 @@ class Settings(BaseSettings):
             raise ValueError(f"LOG_LEVEL must be one of {sorted(valid_levels)}")
         return normalized
 
+    @field_validator("auth_cookie_samesite", mode="before")
+    @classmethod
+    def validate_auth_cookie_samesite(cls, value: object) -> str:
+        """Normalize and validate SameSite policy for authentication cookies."""
+        normalized = str(value or "lax").strip().lower()
+        if normalized not in {"lax", "strict", "none"}:
+            raise ValueError("AUTH_COOKIE_SAMESITE must be 'lax', 'strict', or 'none'.")
+        return normalized
+
     @model_validator(mode="after")
     def validate_environment_constraints(self) -> "Settings":
         """Enforce safe production configuration boundaries."""
+        if self.auth_cookie_samesite == "none" and not self.effective_auth_cookie_secure:
+            raise ValueError(
+                "AUTH_COOKIE_SAMESITE='none' requires AUTH_COOKIE_SECURE=true (HTTPS)."
+            )
         if self.app_env == AppEnvironment.PRODUCTION:
             if not self.cors_origins or "*" in self.cors_origins:
                 raise ValueError(
@@ -393,11 +447,24 @@ class Settings(BaseSettings):
                 )
             if self.storage_backend == StorageBackend.LOCAL:
                 raise ValueError(
-                    "Production environment cannot use local storage; configure S3."
+                    "Production environment cannot use local storage; configure S3 or R2."
+                )
+            if self.storage_backend == StorageBackend.R2 and (
+                not self.s3_endpoint_url or not self.s3_bucket_name
+            ):
+                raise ValueError(
+                    "Production Cloudflare R2 storage requires S3_ENDPOINT_URL and S3_BUCKET_NAME."
                 )
             if self.repository_backend == RepositoryBackend.SQLITE:
                 raise ValueError(
-                    "Production environment cannot use SQLite; configure DynamoDB."
+                    "Production environment cannot use SQLite; configure PostgreSQL or DynamoDB."
+                )
+            if (
+                self.repository_backend == RepositoryBackend.POSTGRESQL
+                and not self.effective_database_url
+            ):
+                raise ValueError(
+                    "Production PostgreSQL backend requires DATABASE_URL."
                 )
         return self
 

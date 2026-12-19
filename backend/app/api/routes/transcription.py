@@ -2,7 +2,12 @@
 
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, status
 
-from app.api.dependencies import get_current_verified_user, get_transcription_service
+from app.api.dependencies import (
+    enforce_ai_rate_limit,
+    get_current_verified_user,
+    get_transcription_service,
+    verify_csrf_for_cookie_request,
+)
 from app.schemas.auth import AuthenticatedUser
 from app.schemas.transcription import (
     StartTranscriptionRequest,
@@ -17,6 +22,10 @@ router = APIRouter(prefix="/videos", tags=["transcription"])
     "/{video_id}/transcribe",
     response_model=TranscriptionResponse,
     status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[
+        Depends(verify_csrf_for_cookie_request),
+        Depends(enforce_ai_rate_limit),
+    ],
     summary="Start speech-to-text transcription for extracted audio",
 )
 def start_video_transcription(

@@ -1,11 +1,13 @@
 """SQLite implementation of VideoRepository for development and testing."""
 
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sqlite3
 from typing import Iterator
+
+from app.core.exceptions import DuplicateRecordError
 
 from app.schemas.auth import (
     AuthSessionRecord,
@@ -417,6 +419,22 @@ class SQLiteVideoRepository:
                 """
                 CREATE INDEX IF NOT EXISTS idx_auth_tokens_user_purpose
                 ON auth_tokens (user_id, purpose, created_at DESC)
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS rate_limits (
+                    rate_key TEXT PRIMARY KEY,
+                    attempt_count INTEGER NOT NULL DEFAULT 0,
+                    window_started_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_rate_limits_window
+                ON rate_limits (window_started_at)
                 """
             )
             self._migrate_legacy_ownership_schema(conn)
@@ -1546,44 +1564,50 @@ class SQLiteVideoRepository:
         """Persist a new user and its provider identity link atomically."""
         subject = provider_subject or record.user_id
         identity_id = f"{provider}:{subject}"
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO users (
-                    id, full_name, email, password_hash, email_verified,
-                    email_verified_at, is_active, failed_login_attempts,
-                    locked_until, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    record.user_id,
-                    record.full_name,
-                    record.email,
-                    record.password_hash,
-                    1 if record.email_verified else 0,
-                    record.email_verified_at.isoformat()
-                    if record.email_verified_at
-                    else None,
-                    1 if record.is_active else 0,
-                    record.failed_login_attempts,
-                    record.locked_until.isoformat() if record.locked_until else None,
-                    record.created_at.isoformat(),
-                    record.updated_at.isoformat(),
-                ),
-            )
-            conn.execute(
-                """
-                INSERT INTO auth_identities (id, user_id, provider, provider_subject, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (
-                    identity_id,
-                    record.user_id,
-                    provider,
-                    subject,
-                    record.created_at.isoformat(),
-                ),
-            )
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO users (
+                        id, full_name, email, password_hash, email_verified,
+                        email_verified_at, is_active, failed_login_attempts,
+                        locked_until, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record.user_id,
+                        record.full_name,
+                        record.email,
+                        record.password_hash,
+                        1 if record.email_verified else 0,
+                        record.email_verified_at.isoformat()
+                        if record.email_verified_at
+                        else None,
+                        1 if record.is_active else 0,
+                        record.failed_login_attempts,
+                        record.locked_until.isoformat() if record.locked_until else None,
+                        record.created_at.isoformat(),
+                        record.updated_at.isoformat(),
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO auth_identities (id, user_id, provider, provider_subject, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        identity_id,
+                        record.user_id,
+                        provider,
+                        subject,
+                        record.created_at.isoformat(),
+                    ),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise DuplicateRecordError(
+                "An account with this email address already exists.",
+                code="email_already_registered",
+            ) from exc
         return record
 
     def get_user_by_id(self, user_id: str) -> UserRecord | None:
@@ -1985,3 +2009,187 @@ class SQLiteVideoRepository:
                 conn.execute("DROP TABLE _legacy_user_preferences")
 
         return updated_counts
+
+    def check_rate_limit(
+        self,
+        rate_key: str,
+        *,
+        max_attempts: int,
+        window_seconds: int,
+        now: datetime,
+    ) -> tuple[bool, int]:
+        """Return (is_limited, retry_after_seconds) without incrementing."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT attempt_count, window_started_at FROM rate_limits WHERE rate_key = ?",
+                (rate_key,),
+            ).fetchone()
+        if row is None:
+            return False, 0
+        started = datetime.fromisoformat(row["window_started_at"])
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        expires_at = started + timedelta(seconds=window_seconds)
+        if expires_at <= now:
+            return False, 0
+        if int(row["attempt_count"]) >= max_attempts:
+            retry = max(1, int((expires_at - now).total_seconds()) + 1)
+            return True, retry
+        return False, 0
+
+    def consume_rate_limit(
+        self,
+        rate_key: str,
+        *,
+        max_attempts: int,
+        window_seconds: int,
+        now: datetime,
+    ) -> tuple[bool, int]:
+        """Atomically check & increment a shared rate-limit counter in SQLite."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT attempt_count, window_started_at FROM rate_limits WHERE rate_key = ?",
+                (rate_key,),
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    """
+                    INSERT INTO rate_limits (rate_key, attempt_count, window_started_at, updated_at)
+                    VALUES (?, 1, ?, ?)
+                    """,
+                    (rate_key, now.isoformat(), now.isoformat()),
+                )
+                return True, 0
+
+            started = datetime.fromisoformat(row["window_started_at"])
+            if started.tzinfo is None:
+                started = started.replace(tzinfo=timezone.utc)
+            expires_at = started + timedelta(seconds=window_seconds)
+
+            if expires_at <= now:
+                conn.execute(
+                    """
+                    UPDATE rate_limits
+                    SET attempt_count = 1, window_started_at = ?, updated_at = ?
+                    WHERE rate_key = ?
+                    """,
+                    (now.isoformat(), now.isoformat(), rate_key),
+                )
+                return True, 0
+
+            attempts = int(row["attempt_count"])
+            if attempts >= max_attempts:
+                retry = max(1, int((expires_at - now).total_seconds()) + 1)
+                return False, retry
+
+            conn.execute(
+                """
+                UPDATE rate_limits
+                SET attempt_count = ?, updated_at = ?
+                WHERE rate_key = ?
+                """,
+                (attempts + 1, now.isoformat(), rate_key),
+            )
+            return True, 0
+
+    def reset_rate_limit(self, rate_key: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM rate_limits WHERE rate_key = ?", (rate_key,))
+
+    def ping(self) -> None:
+        """Verify SQLite DB readability with a minimal query."""
+        with self._connect() as conn:
+            conn.execute("SELECT 1").fetchone()
+
+    def recover_stale_jobs(
+        self,
+        *,
+        stale_before: datetime,
+        recovered_at: datetime,
+    ) -> dict[str, int]:
+        """Mark interrupted active background jobs older than stale_before as failed."""
+        stale_iso = stale_before.isoformat()
+        recovered_iso = recovered_at.isoformat()
+        error_code = "job_interrupted"
+        error_message = "Processing was interrupted before completion. Please retry."
+
+        counts: dict[str, int] = {}
+        with self._connect() as conn:
+            stale_proc_rows = conn.execute(
+                """
+                SELECT video_id FROM video_processing
+                WHERE status IN ('queued', 'probing', 'extracting_audio', 'sampling_frames')
+                  AND (started_at IS NULL OR started_at <= ?)
+                """,
+                (stale_iso,),
+            ).fetchall()
+            proc_cur = conn.execute(
+                """
+                UPDATE video_processing
+                SET status = 'failed',
+                    completed_at = ?,
+                    error_code = ?,
+                    error_message = ?
+                WHERE status IN ('queued', 'probing', 'extracting_audio', 'sampling_frames')
+                  AND (started_at IS NULL OR started_at <= ?)
+                """,
+                (recovered_iso, error_code, error_message, stale_iso),
+            )
+            counts["video_processing"] = int(proc_cur.rowcount)
+
+            if stale_proc_rows:
+                stale_ids = [r["video_id"] for r in stale_proc_rows]
+                placeholders = ",".join("?" for _ in stale_ids)
+                conn.execute(
+                    f"""
+                    UPDATE videos
+                    SET status = 'failed'
+                    WHERE status = 'processing' AND id IN ({placeholders})
+                    """,
+                    stale_ids,
+                )
+
+            tr_cur = conn.execute(
+                """
+                UPDATE video_transcriptions
+                SET status = 'failed',
+                    completed_at = ?,
+                    error_code = ?,
+                    error_message = ?
+                WHERE status IN ('queued', 'uploading_audio', 'in_progress')
+                  AND (started_at IS NULL OR started_at <= ?)
+                """,
+                (recovered_iso, error_code, error_message, stale_iso),
+            )
+            counts["video_transcriptions"] = int(tr_cur.rowcount)
+
+            va_cur = conn.execute(
+                """
+                UPDATE video_visual_analyses
+                SET status = 'failed',
+                    completed_at = ?,
+                    error_code = ?,
+                    error_message = ?
+                WHERE status IN ('queued', 'analyzing_frames')
+                  AND (started_at IS NULL OR started_at <= ?)
+                """,
+                (recovered_iso, error_code, error_message, stale_iso),
+            )
+            counts["video_visual_analyses"] = int(va_cur.rowcount)
+
+            rec_cur = conn.execute(
+                """
+                UPDATE video_recipes
+                SET status = 'failed',
+                    completed_at = ?,
+                    error_code = ?,
+                    error_message = ?
+                WHERE status IN ('queued', 'synthesizing')
+                  AND (started_at IS NULL OR started_at <= ?)
+                """,
+                (recovered_iso, error_code, error_message, stale_iso),
+            )
+            counts["video_recipes"] = int(rec_cur.rowcount)
+
+        return counts

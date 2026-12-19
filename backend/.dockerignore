@@ -1,0 +1,15 @@
+.venv/
+venv/
+.env
+.env.*
+!.env.*.example
+data/
+tests/
+.pytest_cache/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.db
+*.sqlite*
+.git/

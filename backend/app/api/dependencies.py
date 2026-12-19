@@ -10,8 +10,12 @@ from app.adapters.recommendations import (
     GeminiRecommendationAdapter,
     RecommendationAdapter,
 )
-from app.adapters.repository import SQLiteVideoRepository, VideoRepository
-from app.adapters.storage import LocalStorageAdapter, StorageAdapter
+from app.adapters.repository import (
+    PostgresVideoRepository,
+    SQLiteVideoRepository,
+    VideoRepository,
+)
+from app.adapters.storage import LocalStorageAdapter, S3StorageAdapter, StorageAdapter
 from app.adapters.transcription import (
     AmazonTranscribeAdapter,
     AssemblyAITranscribeAdapter,
@@ -33,7 +37,7 @@ from app.core.config import (
     get_settings,
 )
 from app.core.exceptions import AppError
-from app.core.security import SlidingWindowRateLimiter
+from app.core.security import PersistentRateLimiter, hash_rate_limit_identifier
 from app.schemas.auth import AuthenticatedUser
 from app.services.auth_service import AuthService
 from app.services.dashboard_service import DashboardService
@@ -48,7 +52,12 @@ from app.services.vision_service import VisualAnalysisService
 def get_storage_adapter(settings: Settings = Depends(get_settings)) -> StorageAdapter:
     """Resolve the configured StorageAdapter implementation."""
     if settings.storage_backend == StorageBackend.LOCAL:
-        return LocalStorageAdapter(base_dir=settings.local_storage_dir)
+        return LocalStorageAdapter(
+            base_dir=settings.local_storage_dir,
+            processing_dir=settings.processing_storage_dir,
+        )
+    if settings.storage_backend in {StorageBackend.S3, StorageBackend.R2}:
+        return S3StorageAdapter(settings=settings)
     raise AppError(
         f"Storage backend '{settings.storage_backend.value}' is not yet implemented.",
         code="unsupported_storage_backend",
@@ -57,12 +66,20 @@ def get_storage_adapter(settings: Settings = Depends(get_settings)) -> StorageAd
 
 
 def get_video_repository(
+    request: Request,
     settings: Settings = Depends(get_settings),
 ) -> VideoRepository:
     """Resolve the configured VideoRepository implementation."""
     if settings.repository_backend == RepositoryBackend.SQLITE:
         repository = SQLiteVideoRepository(db_path=settings.sqlite_db_path)
         repository.initialize()
+        return repository
+    if settings.repository_backend == RepositoryBackend.POSTGRESQL:
+        repository = getattr(request.app.state, "postgres_repository", None)
+        if repository is None:
+            repository = PostgresVideoRepository(dsn=settings.effective_database_url)
+            repository.initialize()
+            request.app.state.postgres_repository = repository
         return repository
     raise AppError(
         f"Repository backend '{settings.repository_backend.value}' is not yet implemented.",
@@ -113,15 +130,17 @@ def get_transcription_adapter(
 
 
 def get_transcription_service(
+    storage: StorageAdapter = Depends(get_storage_adapter),
     repository: VideoRepository = Depends(get_video_repository),
     adapter: TranscriptionAdapter = Depends(get_transcription_adapter),
     settings: Settings = Depends(get_settings),
 ) -> TranscriptionService:
-    """Construct TranscriptionService with injected repository and STT adapter."""
+    """Construct TranscriptionService with injected repository, storage, and STT adapter."""
     return TranscriptionService(
         repository=repository,
         adapter=adapter,
         settings=settings,
+        storage=storage,
     )
 
 
@@ -141,15 +160,17 @@ def get_vision_adapter(settings: Settings = Depends(get_settings)) -> VisionAdap
 
 
 def get_visual_analysis_service(
+    storage: StorageAdapter = Depends(get_storage_adapter),
     repository: VideoRepository = Depends(get_video_repository),
     adapter: VisionAdapter = Depends(get_vision_adapter),
     settings: Settings = Depends(get_settings),
 ) -> VisualAnalysisService:
-    """Construct VisualAnalysisService with injected repository and vision adapter."""
+    """Construct VisualAnalysisService with injected repository, storage, and vision adapter."""
     return VisualAnalysisService(
         repository=repository,
         adapter=adapter,
         settings=settings,
+        storage=storage,
     )
 
 
@@ -180,11 +201,12 @@ def get_recipe_synthesis_service(
 
 
 def get_dashboard_service(
+    storage: StorageAdapter = Depends(get_storage_adapter),
     repository: VideoRepository = Depends(get_video_repository),
     settings: Settings = Depends(get_settings),
 ) -> DashboardService:
-    """Construct DashboardService with injected SQLite repository and settings."""
-    return DashboardService(repository=repository, settings=settings)
+    """Construct DashboardService with injected repository, storage, and settings."""
+    return DashboardService(repository=repository, settings=settings, storage=storage)
 
 
 def get_recommendation_adapter(
@@ -224,27 +246,24 @@ def get_email_adapter(settings: Settings = Depends(get_settings)) -> EmailAdapte
 
 
 def get_auth_rate_limiter(
-    request: Request,
+    repository: VideoRepository = Depends(get_video_repository),
     settings: Settings = Depends(get_settings),
-) -> SlidingWindowRateLimiter:
-    """Provide a per-FastAPI-app sliding-window rate limiter for auth routes."""
-    limiter = getattr(request.app.state, "auth_rate_limiter", None)
-    if limiter is None:
-        limiter = SlidingWindowRateLimiter(
-            max_attempts=settings.auth_login_max_attempts,
-            window_seconds=settings.auth_login_window_seconds,
-        )
-        request.app.state.auth_rate_limiter = limiter
-    return limiter
+) -> PersistentRateLimiter:
+    """Provide a shared DB-backed rate limiter across workers for auth routes."""
+    return PersistentRateLimiter(
+        repository=repository,
+        max_attempts=settings.auth_login_max_attempts,
+        window_seconds=settings.auth_login_window_seconds,
+    )
 
 
 def get_auth_service(
     repository: VideoRepository = Depends(get_video_repository),
     email_adapter: EmailAdapter = Depends(get_email_adapter),
     settings: Settings = Depends(get_settings),
-    rate_limiter: SlidingWindowRateLimiter = Depends(get_auth_rate_limiter),
+    rate_limiter: PersistentRateLimiter = Depends(get_auth_rate_limiter),
 ) -> AuthService:
-    """Construct AuthService with injected repository, email adapter, and rate limiter."""
+    """Construct AuthService with injected repository, email adapter, and shared rate limiter."""
     return AuthService(
         repository=repository,
         email_adapter=email_adapter,
@@ -313,3 +332,57 @@ def get_current_verified_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
         )
     return auth_service.authenticate_access_token(raw_token, require_verified=True)
+
+
+def enforce_upload_rate_limit(
+    current_user: AuthenticatedUser = Depends(get_current_verified_user),
+    repository: VideoRepository = Depends(get_video_repository),
+    settings: Settings = Depends(get_settings),
+) -> None:
+    """Enforce shared persistent rate limiting on video upload requests per user."""
+    limiter = PersistentRateLimiter(
+        repository=repository,
+        max_attempts=settings.upload_rate_limit_max_requests,
+        window_seconds=settings.upload_rate_limit_window_seconds,
+    )
+    hashed_user = hash_rate_limit_identifier(
+        current_user.user_id,
+        pepper=settings.effective_auth_token_pepper,
+    )
+    allowed, retry_after = limiter.consume(f"upload:user:{hashed_user}")
+    if not allowed:
+        retry = max(1, int(retry_after or 1))
+        raise AppError(
+            "Too many upload requests. Please wait briefly before uploading another video.",
+            code="rate_limit_exceeded",
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            details={"retry_after_seconds": retry},
+            headers={"Retry-After": str(retry)},
+        )
+
+
+def enforce_ai_rate_limit(
+    current_user: AuthenticatedUser = Depends(get_current_verified_user),
+    repository: VideoRepository = Depends(get_video_repository),
+    settings: Settings = Depends(get_settings),
+) -> None:
+    """Enforce shared persistent rate limiting on expensive AI & STT endpoints per user."""
+    limiter = PersistentRateLimiter(
+        repository=repository,
+        max_attempts=settings.ai_rate_limit_max_requests,
+        window_seconds=settings.ai_rate_limit_window_seconds,
+    )
+    hashed_user = hash_rate_limit_identifier(
+        current_user.user_id,
+        pepper=settings.effective_auth_token_pepper,
+    )
+    allowed, retry_after = limiter.consume(f"ai:user:{hashed_user}")
+    if not allowed:
+        retry = max(1, int(retry_after or 1))
+        raise AppError(
+            "Too many AI analysis requests. Please wait briefly and try again.",
+            code="rate_limit_exceeded",
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            details={"retry_after_seconds": retry},
+            headers={"Retry-After": str(retry)},
+        )

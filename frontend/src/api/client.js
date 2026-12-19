@@ -4,6 +4,33 @@ const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
 let unauthorizedListeners = new Set();
 let inflightRefreshPromise = null;
+let inMemoryCsrfToken = "";
+
+export function resolveApiUrl(path) {
+  if (!path) {
+    return "";
+  }
+  const value = String(path);
+  if (/^https?:\/\//i.test(value)) {
+    return value;
+  }
+  const normalizedPath = value.startsWith("/") ? value : `/${value}`;
+  return `${API_BASE_URL}${normalizedPath}`;
+}
+
+export function clearCsrfTokenCache() {
+  inMemoryCsrfToken = "";
+}
+
+function captureCsrfFromPayloadOrHeaders(payload, headers) {
+  if (payload && typeof payload.csrf_token === "string" && payload.csrf_token) {
+    inMemoryCsrfToken = payload.csrf_token;
+  }
+  const headerToken = headers?.get?.("X-CSRF-Token");
+  if (typeof headerToken === "string" && headerToken) {
+    inMemoryCsrfToken = headerToken;
+  }
+}
 
 export function registerUnauthorizedListener(listener) {
   unauthorizedListeners.add(listener);
@@ -13,6 +40,7 @@ export function registerUnauthorizedListener(listener) {
 }
 
 function notifyUnauthorized() {
+  inMemoryCsrfToken = "";
   for (const listener of unauthorizedListeners) {
     try {
       listener();
@@ -37,8 +65,12 @@ export function getCookieValue(name) {
   return "";
 }
 
+function getActiveCsrfToken() {
+  return inMemoryCsrfToken || getCookieValue(CSRF_COOKIE_NAME);
+}
+
 export function hasAuthSessionCookie() {
-  return Boolean(getCookieValue(CSRF_COOKIE_NAME));
+  return Boolean(getActiveCsrfToken());
 }
 
 export class ApiClientError extends Error {
@@ -57,7 +89,7 @@ async function tryRefreshSession() {
   inflightRefreshPromise = (async () => {
     try {
       const headers = { Accept: "application/json" };
-      const csrf = getCookieValue(CSRF_COOKIE_NAME);
+      const csrf = getActiveCsrfToken();
       if (csrf) {
         headers["X-CSRF-Token"] = csrf;
       }
@@ -66,6 +98,15 @@ async function tryRefreshSession() {
         headers,
         credentials: "include",
       });
+      let refreshPayload = null;
+      if (resp.ok) {
+        try {
+          refreshPayload = await resp.clone().json();
+        } catch {
+          refreshPayload = null;
+        }
+        captureCsrfFromPayloadOrHeaders(refreshPayload, resp.headers);
+      }
       return resp.ok;
     } catch {
       return false;
@@ -90,7 +131,7 @@ async function requestJson(
     encodedBody = JSON.stringify(body);
   }
   if (MUTATING_METHODS.has(method.toUpperCase())) {
-    const csrf = getCookieValue(CSRF_COOKIE_NAME);
+    const csrf = getActiveCsrfToken();
     if (csrf) {
       headers["X-CSRF-Token"] = csrf;
     }
@@ -119,6 +160,14 @@ async function requestJson(
     payload = await response.json();
   } catch {
     payload = null;
+  }
+
+  if (response.ok) {
+    if (path === "/api/auth/logout" || path === "/api/auth/reset-password") {
+      inMemoryCsrfToken = "";
+    } else {
+      captureCsrfFromPayloadOrHeaders(payload, response.headers);
+    }
   }
 
   const canAttemptRefresh =
@@ -433,7 +482,7 @@ export function uploadVideo(file, { onProgress, signal } = {}) {
     xhr.open("POST", url);
     xhr.withCredentials = true;
     xhr.setRequestHeader("Accept", "application/json");
-    const csrfToken = getCookieValue(CSRF_COOKIE_NAME);
+    const csrfToken = getActiveCsrfToken();
     if (csrfToken) {
       xhr.setRequestHeader("X-CSRF-Token", csrfToken);
     }

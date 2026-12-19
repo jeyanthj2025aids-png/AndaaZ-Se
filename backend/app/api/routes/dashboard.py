@@ -1,7 +1,6 @@
 """Endpoints for Dashboard overview metrics, activity history, and video thumbnails."""
 
-from fastapi import APIRouter, Depends, Query
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Depends, Query, Response
 
 from app.api.dependencies import get_current_verified_user, get_dashboard_service
 from app.schemas.auth import AuthenticatedUser
@@ -42,9 +41,9 @@ def get_video_thumbnail(
     video_id: str,
     current_user: AuthenticatedUser = Depends(get_current_verified_user),
     dashboard_service: DashboardService = Depends(get_dashboard_service),
-) -> FileResponse:
+) -> Response:
     """Stream an existing extracted JPEG frame owned by current_user."""
-    thumb_path = dashboard_service.resolve_thumbnail_path(
+    thumb_bytes = dashboard_service.get_thumbnail_bytes(
         video_id, user_id=current_user.user_id
     )
-    return FileResponse(path=thumb_path, media_type="image/jpeg")
+    return Response(content=thumb_bytes, media_type="image/jpeg")

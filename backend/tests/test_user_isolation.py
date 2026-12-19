@@ -311,6 +311,7 @@ def test_complete_multi_user_isolation_between_account_a_and_account_b(
         # Account A uploads a video -> storage key scoped to user_a_id
         up_a = client_a.post(
             "/api/videos/upload",
+            headers={"X-CSRF-Token": session_a["csrf_token"]},
             files={"file": ("paneer_tikka.mp4", _make_mp4_bytes(), "video/mp4")},
         )
         assert up_a.status_code == 201
@@ -329,6 +330,7 @@ def test_complete_multi_user_isolation_between_account_a_and_account_b(
         assert (
             client_a.put(
                 "/api/preferences",
+                headers={"X-CSRF-Token": session_a["csrf_token"]},
                 json={
                     "dietary_tags": ["Vegetarian"],
                     "excluded_ingredients": ["peanut"],
@@ -394,12 +396,18 @@ def test_complete_multi_user_isolation_between_account_a_and_account_b(
             ("GET", f"/api/videos/{vid_a}/thumbnail", None),
             ("GET", f"/api/videos/{vid_a}/recommendations", None),
         ):
-            resp = client_b.request(method, path, json=body)
+            resp = client_b.request(
+                method,
+                path,
+                json=body,
+                headers={"X-CSRF-Token": session_b["csrf_token"]},
+            )
             assert resp.status_code == 404, f"Expected 404 for {method} {path}, got {resp.status_code}"
 
         # Account B uploads its own dish -> completely independent context & cache
         up_b = client_b.post(
             "/api/videos/upload",
+            headers={"X-CSRF-Token": session_b["csrf_token"]},
             files={"file": ("idli_sambar.mp4", _make_mp4_bytes(), "video/mp4")},
         )
         assert up_b.status_code == 201
@@ -413,6 +421,7 @@ def test_complete_multi_user_isolation_between_account_a_and_account_b(
         )
         client_b.put(
             "/api/preferences",
+            headers={"X-CSRF-Token": session_b["csrf_token"]},
             json={
                 "dietary_tags": ["Gluten-Free"],
                 "excluded_ingredients": ["dairy"],
@@ -458,7 +467,10 @@ def test_complete_multi_user_isolation_between_account_a_and_account_b(
         assert client_a.get("/api/preferences").json()["preferred_cuisines"] == ["Punjabi"]
 
         # Account A deletes its own video -> succeeds and removes A's files/records without affecting B
-        del_a = client_a.delete(f"/api/videos/{vid_a}")
+        del_a = client_a.delete(
+            f"/api/videos/{vid_a}",
+            headers={"X-CSRF-Token": relogin_a.json()["csrf_token"]},
+        )
         assert del_a.status_code == 200
         assert client_a.get(f"/api/videos/{vid_a}").status_code == 404
         assert client_a.get("/api/dashboard").json()["summary"]["total_videos_uploaded"] == 0

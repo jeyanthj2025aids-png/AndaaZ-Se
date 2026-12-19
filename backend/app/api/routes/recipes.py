@@ -2,7 +2,12 @@
 
 from fastapi import APIRouter, BackgroundTasks, Depends, status
 
-from app.api.dependencies import get_current_verified_user, get_recipe_synthesis_service
+from app.api.dependencies import (
+    enforce_ai_rate_limit,
+    get_current_verified_user,
+    get_recipe_synthesis_service,
+    verify_csrf_for_cookie_request,
+)
 from app.schemas.auth import AuthenticatedUser
 from app.schemas.recipe import (
     RecipeSynthesisResponse,
@@ -18,6 +23,10 @@ router = APIRouter(prefix="/videos", tags=["recipes"])
     "/{video_id}/synthesize-recipe",
     response_model=RecipeSynthesisResponse,
     status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[
+        Depends(verify_csrf_for_cookie_request),
+        Depends(enforce_ai_rate_limit),
+    ],
     summary="Synthesize a structured recipe from completed visual and audio analysis",
 )
 def start_recipe_synthesis(
@@ -49,6 +58,10 @@ def get_recipe(
 @router.post(
     "/{video_id}/translate-recipe",
     response_model=RecipeTranslationResponse,
+    dependencies=[
+        Depends(verify_csrf_for_cookie_request),
+        Depends(enforce_ai_rate_limit),
+    ],
     summary="Translate an existing synthesized recipe into a supported language",
 )
 def translate_recipe(

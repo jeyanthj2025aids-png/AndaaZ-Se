@@ -22,6 +22,7 @@ from app.schemas.recipe import (
 )
 from app.schemas.transcription import TranscriptionStatus
 from app.schemas.vision import VisualAnalysisStatus
+from app.services.reliability import acquire_job_lock
 
 logger = get_logger(__name__)
 
@@ -84,35 +85,36 @@ class RecipeSynthesisService:
                 status_code=status.HTTP_409_CONFLICT,
             )
 
-        existing = self.repository.get_recipe(video_id)
-        if existing and existing.status in ACTIVE_RECIPE_SYNTHESIS_STATUSES:
-            raise AppError(
-                f"Recipe synthesis is already in progress for video '{video_id}'.",
-                code="recipe_synthesis_in_progress",
-                status_code=status.HTTP_409_CONFLICT,
+        with acquire_job_lock("recipe_synthesis", video_id):
+            existing = self.repository.get_recipe(video_id)
+            if existing and existing.status in ACTIVE_RECIPE_SYNTHESIS_STATUSES:
+                raise AppError(
+                    f"Recipe synthesis is already in progress for video '{video_id}'.",
+                    code="recipe_synthesis_in_progress",
+                    status_code=status.HTTP_409_CONFLICT,
+                )
+
+            self.adapter.validate_configuration()
+
+            now = datetime.now(timezone.utc)
+            record = RecipeSynthesisRecord(
+                video_id=video_id,
+                recipe_id=str(uuid.uuid4()),
+                provider=self.adapter.provider_name,
+                model_name=self.adapter.model_name,
+                status=RecipeSynthesisStatus.QUEUED,
+                audio_included=audio_ready,
+                visual_frames_used=frames_count,
+                recipe=None,
+                started_at=now,
+                completed_at=None,
+                error_code=None,
+                error_message=None,
             )
+            self.repository.upsert_recipe(record)
 
-        self.adapter.validate_configuration()
-
-        now = datetime.now(timezone.utc)
-        record = RecipeSynthesisRecord(
-            video_id=video_id,
-            recipe_id=str(uuid.uuid4()),
-            provider=self.adapter.provider_name,
-            model_name=self.adapter.model_name,
-            status=RecipeSynthesisStatus.QUEUED,
-            audio_included=audio_ready,
-            visual_frames_used=frames_count,
-            recipe=None,
-            started_at=now,
-            completed_at=None,
-            error_code=None,
-            error_message=None,
-        )
-        self.repository.upsert_recipe(record)
-
-        background_tasks.add_task(self.run_recipe_synthesis, video_id)
-        return RecipeSynthesisResponse.from_record(record)
+            background_tasks.add_task(self.run_recipe_synthesis, video_id)
+            return RecipeSynthesisResponse.from_record(record)
 
     def run_recipe_synthesis(self, video_id: str) -> RecipeSynthesisResponse:
         """Execute structured recipe synthesis and persist result or error in SQLite."""

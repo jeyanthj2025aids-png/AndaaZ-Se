@@ -1,7 +1,6 @@
 """Application authentication service: Argon2id, verification, recovery, and sessions."""
 
 from datetime import datetime, timedelta, timezone
-import sqlite3
 import uuid
 
 from fastapi import status
@@ -9,14 +8,16 @@ from fastapi import status
 from app.adapters.email.base import EmailAdapter
 from app.adapters.repository.base import VideoRepository
 from app.core.config import Settings
-from app.core.exceptions import AppError
+from app.core.exceptions import AppError, DuplicateRecordError
 from app.core.logging import get_logger
 from app.core.security import (
+    PersistentRateLimiter,
     SlidingWindowRateLimiter,
     create_access_token,
     decode_access_token,
     generate_opaque_token,
     hash_password,
+    hash_rate_limit_identifier,
     hash_token,
     verify_password,
 )
@@ -50,7 +51,7 @@ class AuthService:
         repository: VideoRepository,
         email_adapter: EmailAdapter,
         settings: Settings,
-        rate_limiter: SlidingWindowRateLimiter | None = None,
+        rate_limiter: PersistentRateLimiter | SlidingWindowRateLimiter | None = None,
     ) -> None:
         self.repository = repository
         self.email_adapter = email_adapter
@@ -58,6 +59,24 @@ class AuthService:
         self.rate_limiter = rate_limiter or SlidingWindowRateLimiter(
             max_attempts=settings.auth_login_max_attempts,
             window_seconds=settings.auth_login_window_seconds,
+        )
+
+    def _rate_key(self, namespace: str, *identifiers: str) -> str:
+        pepper = self.settings.effective_auth_token_pepper
+        hashed_parts = [
+            hash_rate_limit_identifier(part, pepper=pepper) for part in identifiers
+        ]
+        return f"{namespace}:{':'.join(hashed_parts)}"
+
+    @staticmethod
+    def _rate_limit_error(message: str, retry_after_seconds: int) -> AppError:
+        retry = max(1, int(retry_after_seconds or 1))
+        return AppError(
+            message,
+            code="rate_limit_exceeded",
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            details={"retry_after_seconds": retry},
+            headers={"Retry-After": str(retry)},
         )
 
     @staticmethod
@@ -93,8 +112,22 @@ class AuthService:
         self.repository.create_auth_token(record)
         return raw_token
 
-    def register(self, payload: RegisterRequest) -> RegisterResponse:
+    def register(
+        self, payload: RegisterRequest, *, client_ip: str | None = None
+    ) -> RegisterResponse:
         """Create a new local user with Argon2id hash and dispatch verification email if configured."""
+        reg_key = self._rate_key("register:ip", client_ip or "unknown")
+        allowed, retry_after = self.rate_limiter.consume(
+            reg_key,
+            max_attempts=self.settings.auth_register_max_attempts,
+            window_seconds=self.settings.auth_register_window_seconds,
+        )
+        if not allowed:
+            raise self._rate_limit_error(
+                "Too many registration attempts. Please wait briefly and try again.",
+                retry_after,
+            )
+
         existing = self.repository.get_user_by_email(payload.email)
         if existing is not None:
             raise AppError(
@@ -119,7 +152,7 @@ class AuthService:
         )
         try:
             self.repository.create_user(user, provider="local")
-        except sqlite3.IntegrityError as exc:
+        except DuplicateRecordError as exc:
             raise AppError(
                 "An account with this email address already exists.",
                 code="email_already_registered",
@@ -243,16 +276,18 @@ class AuthService:
         user_agent: str | None = None,
     ) -> tuple[AuthSessionResponse, str, str, str, int]:
         """Authenticate email + password with rate limiting, lockout protection, and verified check."""
-        ip_key = f"login:ip:{client_ip or 'unknown'}"
-        email_key = f"login:email:{payload.email}"
+        ip_key = self._rate_key("login:ip", client_ip or "unknown")
+        email_key = self._rate_key("login:email", payload.email)
 
-        if self.rate_limiter.is_limited(ip_key) or self.rate_limiter.is_limited(
-            email_key
-        ):
-            raise AppError(
+        if self.rate_limiter.is_limited(ip_key):
+            raise self._rate_limit_error(
                 "Too many failed sign-in attempts. Please wait briefly and try again.",
-                code="rate_limit_exceeded",
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                self.rate_limiter.retry_after(ip_key),
+            )
+        if self.rate_limiter.is_limited(email_key):
+            raise self._rate_limit_error(
+                "Too many failed sign-in attempts. Please wait briefly and try again.",
+                self.rate_limiter.retry_after(email_key),
             )
 
         now = datetime.now(timezone.utc)
@@ -260,10 +295,10 @@ class AuthService:
 
         if user is not None and user.locked_until and user.locked_until > now:
             self.rate_limiter.record_failure(ip_key)
-            raise AppError(
+            lock_remaining = max(1, int((user.locked_until - now).total_seconds()))
+            raise self._rate_limit_error(
                 "Too many failed sign-in attempts. Please wait briefly and try again.",
-                code="rate_limit_exceeded",
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                lock_remaining,
             )
 
         if user is None:
@@ -368,14 +403,13 @@ class AuthService:
         self, email: str, *, client_ip: str | None = None
     ) -> AuthActionResponse:
         """Re-issue email verification link if unverified, without enumerating emails."""
-        rate_key = f"resend:{client_ip or 'unknown'}:{email}"
-        if self.rate_limiter.is_limited(rate_key):
-            raise AppError(
+        rate_key = self._rate_key("resend", client_ip or "unknown", email)
+        allowed, retry_after = self.rate_limiter.consume(rate_key)
+        if not allowed:
+            raise self._rate_limit_error(
                 "Too many verification email requests. Please wait briefly and try again.",
-                code="rate_limit_exceeded",
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                retry_after,
             )
-        self.rate_limiter.record_failure(rate_key)
 
         err = self.email_adapter.configuration_error()
         if err:
@@ -414,14 +448,13 @@ class AuthService:
         self, email: str, *, client_ip: str | None = None
     ) -> AuthActionResponse:
         """Issue single-use password reset link without revealing account existence."""
-        rate_key = f"forgot:{client_ip or 'unknown'}:{email}"
-        if self.rate_limiter.is_limited(rate_key):
-            raise AppError(
+        rate_key = self._rate_key("forgot", client_ip or "unknown", email)
+        allowed, retry_after = self.rate_limiter.consume(rate_key)
+        if not allowed:
+            raise self._rate_limit_error(
                 "Too many password reset requests. Please wait briefly and try again.",
-                code="rate_limit_exceeded",
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                retry_after,
             )
-        self.rate_limiter.record_failure(rate_key)
 
         err = self.email_adapter.configuration_error()
         if err:

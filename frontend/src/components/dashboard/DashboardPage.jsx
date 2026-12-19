@@ -24,6 +24,7 @@ import {
   fetchTranscriptionStatus,
   fetchVideoMetadata,
   fetchVisualAnalysisStatus,
+  resolveApiUrl,
   savePreferences,
 } from "../../api/client";
 import { DietaryPreferencesPanel } from "../recommendations/DietaryPreferencesPanel";
@@ -72,7 +73,7 @@ function ActivityThumbnail({ item }) {
     return (
       <div className="relative h-40 w-full shrink-0 overflow-hidden rounded-2xl border border-border bg-forest sm:h-32 sm:w-44">
         <img
-          src={item.thumbnail_url}
+          src={resolveApiUrl(item.thumbnail_url)}
           alt={`Frame preview from ${item.recipe_title || item.original_filename}`}
           onError={() => setImgFailed(true)}
           className="atelier-img-zoom h-full w-full object-cover"

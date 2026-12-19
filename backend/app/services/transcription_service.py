@@ -1,12 +1,13 @@
 """Orchestrates speech-to-text transcription for extracted cooking video audio."""
 
 from datetime import datetime, timezone
-from pathlib import Path
 import time
 
 from fastapi import BackgroundTasks, status
 
 from app.adapters.repository.base import VideoRepository
+from app.adapters.storage.base import StorageAdapter
+from app.adapters.storage.local import LocalStorageAdapter
 from app.adapters.transcription.base import TranscriptionAdapter
 from app.core.config import Settings
 from app.core.exceptions import AppError
@@ -18,6 +19,7 @@ from app.schemas.transcription import (
     TranscriptionResponse,
     TranscriptionStatus,
 )
+from app.services.reliability import acquire_job_lock
 
 logger = get_logger(__name__)
 
@@ -31,23 +33,23 @@ class TranscriptionService:
         repository: VideoRepository,
         adapter: TranscriptionAdapter,
         settings: Settings,
+        storage: StorageAdapter | None = None,
     ) -> None:
         self.repository = repository
         self.adapter = adapter
         self.settings = settings
+        self.storage = storage or LocalStorageAdapter(
+            base_dir=settings.local_storage_dir,
+            processing_dir=settings.processing_storage_dir,
+        )
 
-    def _resolve_extracted_wav_path(self, video_id: str, storage_key: str) -> Path:
-        base_dir = self.settings.processing_storage_dir.resolve()
-        relative = storage_key.removeprefix("processed/").lstrip("/")
-        wav_path = (base_dir / relative).resolve()
-        wav_path.relative_to(base_dir)
-        if not wav_path.is_file():
+    def _ensure_extracted_wav_exists(self, video_id: str, storage_key: str) -> None:
+        if not self.storage.exists(storage_key):
             raise AppError(
                 f"Extracted WAV audio for video '{video_id}' was not found in processing storage.",
                 code="extracted_audio_missing",
                 status_code=status.HTTP_404_NOT_FOUND,
             )
-        return wav_path
 
     def start_transcription(
         self,
@@ -86,34 +88,35 @@ class TranscriptionService:
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             )
 
-        self._resolve_extracted_wav_path(video_id, processing.audio.storage_key)
+        self._ensure_extracted_wav_exists(video_id, processing.audio.storage_key)
         validated_mode = self.adapter.validate_language_mode(language_mode)
 
-        existing = self.repository.get_transcription(video_id)
-        if existing and existing.status in ACTIVE_TRANSCRIPTION_STATUSES:
-            raise AppError(
-                f"Transcription is already in progress for video '{video_id}'.",
-                code="transcription_in_progress",
-                status_code=status.HTTP_409_CONFLICT,
+        with acquire_job_lock("transcription", video_id):
+            existing = self.repository.get_transcription(video_id)
+            if existing and existing.status in ACTIVE_TRANSCRIPTION_STATUSES:
+                raise AppError(
+                    f"Transcription is already in progress for video '{video_id}'.",
+                    code="transcription_in_progress",
+                    status_code=status.HTTP_409_CONFLICT,
+                )
+
+            # Fail fast if STT credentials or bucket are missing.
+            self.adapter.validate_configuration()
+
+            now = datetime.now(timezone.utc)
+            record = TranscriptionRecord(
+                video_id=video_id,
+                provider=self.adapter.provider_name,
+                job_name=None,
+                status=TranscriptionStatus.QUEUED,
+                requested_language_mode=validated_mode,
+                started_at=now,
+                completed_at=None,
             )
+            self.repository.upsert_transcription(record)
 
-        # Fail fast if AWS region, S3 bucket, or credentials are missing.
-        self.adapter.validate_configuration()
-
-        now = datetime.now(timezone.utc)
-        record = TranscriptionRecord(
-            video_id=video_id,
-            provider=self.adapter.provider_name,
-            job_name=None,
-            status=TranscriptionStatus.QUEUED,
-            requested_language_mode=validated_mode,
-            started_at=now,
-            completed_at=None,
-        )
-        self.repository.upsert_transcription(record)
-
-        background_tasks.add_task(self.run_transcription, video_id, validated_mode)
-        return TranscriptionResponse.from_record(record)
+            background_tasks.add_task(self.run_transcription, video_id, validated_mode)
+            return TranscriptionResponse.from_record(record)
 
     def run_transcription(
         self,
@@ -147,18 +150,17 @@ class TranscriptionService:
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 )
 
-            wav_path = self._resolve_extracted_wav_path(
-                video_id, processing.audio.storage_key
-            )
+            self._ensure_extracted_wav_exists(video_id, processing.audio.storage_key)
 
             record.status = TranscriptionStatus.UPLOADING_AUDIO
             record.error_code = None
             record.error_message = None
             self.repository.upsert_transcription(record)
 
-            staged_bucket, staged_key, media_uri = self.adapter.stage_audio(
-                video_id, wav_path
-            )
+            with self.storage.open_local_file(processing.audio.storage_key) as wav_path:
+                staged_bucket, staged_key, media_uri = self.adapter.stage_audio(
+                    video_id, wav_path
+                )
 
             job_name = self.adapter.start_job(
                 video_id=video_id,

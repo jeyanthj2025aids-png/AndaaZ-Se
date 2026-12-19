@@ -583,3 +583,187 @@ def test_local_development_without_smtp_allows_immediate_login_and_access(
         assert login.status_code == 200
         assert client.get("/api/auth/me").status_code == 200
         assert client.get("/api/dashboard").status_code == 200
+
+
+def test_csrf_enforced_on_all_cookie_authenticated_mutating_routes(
+    tmp_path: Path,
+) -> None:
+    """Cookie-authenticated mutating routes require X-CSRF-Token matching CSRF cookie."""
+    settings = Settings(
+        _env_file=None,
+        app_env=AppEnvironment.DEVELOPMENT,
+        local_storage_dir=tmp_path / "uploads",
+        processing_storage_dir=tmp_path / "processed",
+        sqlite_db_path=tmp_path / "csrf_auth.db",
+        email_provider=EmailProvider.NONE,
+    )
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        client.post(
+            "/api/auth/register",
+            json={
+                "full_name": "CSRF Chef",
+                "email": "csrfchef@example.com",
+                "password": "CsrfChefPassword2026!",
+                "confirm_password": "CsrfChefPassword2026!",
+            },
+        )
+        login_res = client.post(
+            "/api/auth/login",
+            json={
+                "email": "csrfchef@example.com",
+                "password": "CsrfChefPassword2026!",
+            },
+        )
+        assert login_res.status_code == 200
+
+        # Simulate cookie-authenticated requests without X-CSRF-Token across all state-changing endpoints
+        for method, path, kwargs in (
+            (
+                "POST",
+                "/api/videos/upload",
+                {"files": {"file": ("test.mp4", b"\x00\x00\x00\x18ftypisom", "video/mp4")}},
+            ),
+            ("DELETE", "/api/videos/vid-missing", {}),
+            ("POST", "/api/videos/vid-missing/process", {}),
+            ("POST", "/api/videos/vid-missing/analyze-visuals", {}),
+            ("POST", "/api/videos/vid-missing/transcribe", {"json": {}}),
+            ("POST", "/api/videos/vid-missing/synthesize-recipe", {}),
+            ("POST", "/api/videos/vid-missing/translate-recipe", {"json": {"target_language": "hi"}}),
+            ("PUT", "/api/preferences", {"json": {"dietary_tags": ["Vegan"]}}),
+            ("DELETE", "/api/preferences", {}),
+        ):
+            res = client.request(method, path, **kwargs)
+            assert res.status_code == 403, f"Expected 403 CSRF for {method} {path}, got {res.status_code}"
+            assert res.json()["error"]["code"] == "csrf_validation_failed"
+
+        # With valid X-CSRF-Token, preferences PUT/DELETE pass CSRF validation cleanly
+        csrf_token = login_res.json()["csrf_token"]
+        put_ok = client.put(
+            "/api/preferences",
+            headers={"X-CSRF-Token": csrf_token},
+            json={"dietary_tags": ["Vegan"]},
+        )
+        assert put_ok.status_code == 200
+        del_ok = client.delete(
+            "/api/preferences",
+            headers={"X-CSRF-Token": csrf_token},
+        )
+        assert del_ok.status_code == 200
+
+
+def test_auth_cookie_domain_applied_when_configured(tmp_path: Path) -> None:
+    """Login and logout set/delete cookies with AUTH_COOKIE_DOMAIN when configured."""
+    settings = Settings(
+        _env_file=None,
+        app_env=AppEnvironment.DEVELOPMENT,
+        local_storage_dir=tmp_path / "uploads",
+        processing_storage_dir=tmp_path / "processed",
+        sqlite_db_path=tmp_path / "domain_auth.db",
+        email_provider=EmailProvider.NONE,
+        auth_cookie_domain=".andaazse.example",
+    )
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        client.post(
+            "/api/auth/register",
+            json={
+                "full_name": "Domain Chef",
+                "email": "domainchef@example.com",
+                "password": "DomainChefPassword2026!",
+                "confirm_password": "DomainChefPassword2026!",
+            },
+        )
+        login_res = client.post(
+            "/api/auth/login",
+            json={
+                "email": "domainchef@example.com",
+                "password": "DomainChefPassword2026!",
+            },
+        )
+        assert login_res.status_code == 200
+        set_cookie_values = login_res.headers.get_list("set-cookie")
+        assert len(set_cookie_values) >= 3
+        assert all("Domain=.andaazse.example" in c or "domain=.andaazse.example" in c for c in set_cookie_values)
+
+
+def test_auth_service_maps_duplicate_record_error_without_sqlite_dependency(
+    tmp_path: Path,
+) -> None:
+    """AuthService.register maps repository DuplicateRecordError to 409 cleanly."""
+    from unittest.mock import MagicMock
+    from app.core.exceptions import AppError, DuplicateRecordError
+    from app.schemas.auth import RegisterRequest
+    from app.services.auth_service import AuthService
+
+    fake_repo = MagicMock()
+    fake_repo.get_user_by_email.return_value = None
+    fake_repo.create_user.side_effect = DuplicateRecordError(
+        "Duplicate email from PostgreSQL adapter.",
+        code="email_already_registered",
+    )
+
+    service = AuthService(
+        repository=fake_repo,
+        email_adapter=CaptureEmailAdapter(configured=False),
+        settings=Settings(
+            _env_file=None,
+            app_env=AppEnvironment.DEVELOPMENT,
+            local_storage_dir=tmp_path / "uploads",
+            processing_storage_dir=tmp_path / "processed",
+            sqlite_db_path=tmp_path / "unused.db",
+            email_provider=EmailProvider.NONE,
+        ),
+    )
+
+    with pytest.raises(AppError) as exc_info:
+        service.register(
+            RegisterRequest(
+                full_name="Race Chef",
+                email="race@example.com",
+                password="RaceChefPassword2026!",
+                confirm_password="RaceChefPassword2026!",
+            )
+        )
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.code == "email_already_registered"
+
+
+def test_cross_origin_csrf_and_cors_expose_headers(tmp_path: Path) -> None:
+    """GET /api/auth/me exposes X-CSRF-Token and CORS exposes Retry-After and X-CSRF-Token."""
+    email_adapter = CaptureEmailAdapter(configured=True)
+    app, _, _ = _build_auth_app(tmp_path, email_adapter=email_adapter)
+
+    with TestClient(app) as client:
+        reg = client.post(
+            "/api/auth/register",
+            json={
+                "full_name": "Chef Test",
+                "email": "chef@example.com",
+                "password": "ChefPassword2026!",
+                "confirm_password": "ChefPassword2026!",
+            },
+        )
+        assert reg.status_code == 201
+        token = _extract_token_from_url(email_adapter.verification_emails[0]["verification_url"])
+        verify_res = client.post("/api/auth/verify-email", json={"token": token})
+        assert verify_res.status_code == 200
+
+        login_res = client.post(
+            "/api/auth/login",
+            json={"email": "chef@example.com", "password": "ChefPassword2026!"},
+        )
+        assert login_res.status_code == 200
+        csrf_token = login_res.json()["csrf_token"]
+
+        me_res = client.get(
+            "/api/auth/me",
+            headers={"Origin": "http://localhost:5173"},
+        )
+        assert me_res.status_code == 200
+        assert me_res.headers.get("X-CSRF-Token") == csrf_token
+        expose = (me_res.headers.get("access-control-expose-headers") or "").lower()
+        assert "retry-after" in expose
+        assert "x-csrf-token" in expose

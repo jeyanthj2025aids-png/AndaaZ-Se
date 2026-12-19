@@ -20,6 +20,14 @@ class StorageAdapter(Protocol):
         """Remove an object if it exists."""
         ...
 
+    def delete_prefix(self, prefix: str) -> None:
+        """Remove all objects whose keys begin with the given prefix."""
+        ...
+
     def exists(self, storage_key: str) -> bool:
         """Return True if an object exists at storage_key."""
+        ...
+
+    def check_readiness(self) -> None:
+        """Verify storage backend connectivity/writability without exposing secrets."""
         ...

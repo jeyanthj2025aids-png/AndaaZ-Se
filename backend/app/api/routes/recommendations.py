@@ -3,8 +3,10 @@
 from fastapi import APIRouter, Depends, Query
 
 from app.api.dependencies import (
+    enforce_ai_rate_limit,
     get_current_verified_user,
     get_recommendation_service,
+    verify_csrf_for_cookie_request,
 )
 from app.schemas.auth import AuthenticatedUser
 from app.schemas.recommendations import (
@@ -33,6 +35,7 @@ def get_preferences(
 @router.put(
     "/preferences",
     response_model=CulinaryPreferences,
+    dependencies=[Depends(verify_csrf_for_cookie_request)],
     summary="Save optional culinary preferences and exclusions",
 )
 def update_preferences(
@@ -49,6 +52,7 @@ def update_preferences(
 @router.delete(
     "/preferences",
     response_model=CulinaryPreferences,
+    dependencies=[Depends(verify_csrf_for_cookie_request)],
     summary="Clear all saved culinary preferences",
 )
 def clear_preferences(
@@ -62,6 +66,7 @@ def clear_preferences(
 @router.get(
     "/recommendations",
     response_model=RecommendationsResponse,
+    dependencies=[Depends(enforce_ai_rate_limit)],
     summary="Generate or return cached activity-based AI recipe recommendations",
 )
 def get_dashboard_recommendations(
@@ -78,6 +83,7 @@ def get_dashboard_recommendations(
 @router.get(
     "/videos/{video_id}/recommendations",
     response_model=RecommendationsResponse,
+    dependencies=[Depends(enforce_ai_rate_limit)],
     summary="Generate or return similar and related dish recommendations for a video",
 )
 def get_video_recommendations(

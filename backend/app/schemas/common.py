@@ -55,3 +55,23 @@ class HealthResponse(BaseModel):
     uptime_seconds: float = Field(ge=0.0)
     modules: ConfiguredModules
     capabilities: ServiceCapabilities
+
+
+class LivenessResponse(BaseModel):
+    """Response model for GET /api/health/live."""
+
+    status: str = Field(default="alive")
+    service: str
+    version: str
+    timestamp: datetime
+
+
+class ReadinessResponse(BaseModel):
+    """Response model for GET /api/health/ready."""
+
+    status: str
+    service: str
+    version: str
+    environment: str
+    timestamp: datetime
+    checks: dict[str, str]
