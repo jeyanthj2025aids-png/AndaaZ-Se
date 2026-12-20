@@ -4,6 +4,8 @@ services:
     runtime: docker
     dockerfilePath: ./backend/Dockerfile
     dockerContext: ./backend
+    # Free tier requires no card details; note container local disk is ephemeral across restarts/redeploys.
+    # Persisted PostgreSQL recipes/history/users survive restarts, while raw video/frame files require a persistent disk or object store.
     plan: free
     autoDeploy: true
     healthCheckPath: /api/health/ready
@@ -15,7 +17,11 @@ services:
       - key: REPOSITORY_BACKEND
         value: postgresql
       - key: STORAGE_BACKEND
-        value: r2
+        value: local
+      - key: LOCAL_STORAGE_DIR
+        value: /app/data/uploads
+      - key: PROCESSING_STORAGE_DIR
+        value: /app/data/processed
       - key: AI_PROVIDER
         value: gemini
       - key: VISION_PROVIDER
@@ -57,14 +63,6 @@ services:
       - key: AUTH_JWT_SECRET
         sync: false
       - key: AUTH_TOKEN_PEPPER
-        sync: false
-      - key: S3_ENDPOINT_URL
-        sync: false
-      - key: S3_ACCESS_KEY_ID
-        sync: false
-      - key: S3_SECRET_ACCESS_KEY
-        sync: false
-      - key: S3_BUCKET_NAME
         sync: false
       - key: GEMINI_API_KEY
         sync: false

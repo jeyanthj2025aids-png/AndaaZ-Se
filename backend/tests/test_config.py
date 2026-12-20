@@ -24,15 +24,16 @@ def test_development_defaults() -> None:
     assert settings.is_production is False
 
 
-def test_production_rejects_local_backends_and_wildcard_cors() -> None:
-    """Production settings reject local storage, SQLite, or wildcard CORS."""
+def test_production_rejects_sqlite_and_wildcard_cors_and_allows_local_storage() -> None:
+    """Production settings reject SQLite or wildcard CORS, while permitting local storage."""
     with pytest.raises(ValidationError):
         Settings(
             _env_file=None,
             app_env=AppEnvironment.PRODUCTION,
             cors_origins=["*"],
-            storage_backend=StorageBackend.S3,
-            repository_backend=RepositoryBackend.DYNAMODB,
+            storage_backend=StorageBackend.LOCAL,
+            repository_backend=RepositoryBackend.POSTGRESQL,
+            database_url="postgresql://user:pass@db.example.com:5432/andaaz_se",
         )
 
     with pytest.raises(ValidationError):
@@ -41,17 +42,21 @@ def test_production_rejects_local_backends_and_wildcard_cors() -> None:
             app_env=AppEnvironment.PRODUCTION,
             cors_origins=["https://andaazse.example"],
             storage_backend=StorageBackend.LOCAL,
-            repository_backend=RepositoryBackend.DYNAMODB,
-        )
-
-    with pytest.raises(ValidationError):
-        Settings(
-            _env_file=None,
-            app_env=AppEnvironment.PRODUCTION,
-            cors_origins=["https://andaazse.example"],
-            storage_backend=StorageBackend.S3,
             repository_backend=RepositoryBackend.SQLITE,
         )
+
+    prod_local = Settings(
+        _env_file=None,
+        app_env=AppEnvironment.PRODUCTION,
+        cors_origins=["https://andaazse.example"],
+        storage_backend=StorageBackend.LOCAL,
+        repository_backend=RepositoryBackend.POSTGRESQL,
+        database_url="postgresql://user:pass@db.example.com:5432/andaaz_se",
+        auth_cookie_samesite="none",
+    )
+    assert prod_local.is_production is True
+    assert prod_local.storage_backend == StorageBackend.LOCAL
+    assert prod_local.effective_auth_cookie_secure is True
 
 
 def test_production_accepts_valid_cloud_configuration() -> None:
@@ -157,3 +162,15 @@ def test_cookie_samesite_and_production_cloud_validation() -> None:
     )
     assert cross_domain.auth_cookie_samesite == "none"
     assert cross_domain.effective_auth_cookie_secure is True
+
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            app_env=AppEnvironment.PRODUCTION,
+            cors_origins=["https://app.example.com"],
+            storage_backend=StorageBackend.LOCAL,
+            local_storage_dir="/tmp/same-dir",
+            processing_storage_dir="/tmp/same-dir",
+            repository_backend=RepositoryBackend.POSTGRESQL,
+            database_url="postgresql://u:p@host:5432/db",
+        )

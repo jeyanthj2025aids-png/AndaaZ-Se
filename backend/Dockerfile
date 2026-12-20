@@ -21,7 +21,8 @@ RUN pip install --upgrade pip \
     && pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
-RUN chown -R appuser:appuser /app
+RUN mkdir -p /app/data/uploads /app/data/processed \
+    && chown -R appuser:appuser /app
 
 USER appuser
 

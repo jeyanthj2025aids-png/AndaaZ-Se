@@ -440,14 +440,14 @@ class Settings(BaseSettings):
             raise ValueError(
                 "AUTH_COOKIE_SAMESITE='none' requires AUTH_COOKIE_SECURE=true (HTTPS)."
             )
+        if self.local_storage_dir.resolve() == self.processing_storage_dir.resolve():
+            raise ValueError(
+                "LOCAL_STORAGE_DIR and PROCESSING_STORAGE_DIR must be distinct directories."
+            )
         if self.app_env == AppEnvironment.PRODUCTION:
             if not self.cors_origins or "*" in self.cors_origins:
                 raise ValueError(
                     "Production environment requires explicit CORS_ORIGINS without '*'."
-                )
-            if self.storage_backend == StorageBackend.LOCAL:
-                raise ValueError(
-                    "Production environment cannot use local storage; configure S3 or R2."
                 )
             if self.storage_backend == StorageBackend.R2 and (
                 not self.s3_endpoint_url or not self.s3_bucket_name

@@ -8,7 +8,13 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.adapters.repository import PostgresVideoRepository, SQLiteVideoRepository
 from app.api.router import api_router
-from app.core.config import RepositoryBackend, Settings, StorageBackend, get_settings
+from app.core.config import (
+    AppEnvironment,
+    RepositoryBackend,
+    Settings,
+    StorageBackend,
+    get_settings,
+)
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging, get_logger
 from app.services.reliability import recover_startup_jobs
@@ -28,6 +34,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if resolved_settings.storage_backend == StorageBackend.LOCAL:
             resolved_settings.local_storage_dir.mkdir(parents=True, exist_ok=True)
             resolved_settings.processing_storage_dir.mkdir(parents=True, exist_ok=True)
+            if resolved_settings.app_env == AppEnvironment.PRODUCTION:
+                logger.warning(
+                    "Running in production with local filesystem storage "
+                    "(uploads=%s, processed=%s). Without a persistent volume, "
+                    "uploaded video files and extracted frames are ephemeral across container restarts.",
+                    resolved_settings.local_storage_dir,
+                    resolved_settings.processing_storage_dir,
+                )
         if resolved_settings.repository_backend == RepositoryBackend.SQLITE:
             sqlite_repo = SQLiteVideoRepository(db_path=resolved_settings.sqlite_db_path)
             sqlite_repo.initialize()
