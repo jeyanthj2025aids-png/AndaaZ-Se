@@ -1,4 +1,12 @@
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/+$/, "");
+const DEFAULT_PROD_API_BASE_URL = "https://andaaz-se-backend-o52q.onrender.com";
+const configuredApiBase = import.meta.env.VITE_API_BASE_URL;
+const API_BASE_URL = (
+  configuredApiBase !== undefined && configuredApiBase !== ""
+    ? configuredApiBase
+    : import.meta.env.MODE === "production"
+      ? DEFAULT_PROD_API_BASE_URL
+      : ""
+).replace(/\/+$/, "");
 const CSRF_COOKIE_NAME = "andaaz_csrf";
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
