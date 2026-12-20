@@ -27,7 +27,7 @@ services:
       - key: VISION_PROVIDER
         value: cloudflare
       - key: CLOUDFLARE_VISION_MODEL
-        value: "@cf/moondream/moondream3-preview"
+        value: "@cf/moondream/moondream3.1-9B-A2B"
       - key: STT_PROVIDER
         value: assemblyai
       - key: FFMPEG_PATH
